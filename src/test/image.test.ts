@@ -3,8 +3,8 @@ import { estimateShift } from '../editor/align'
 import { multibandBlend } from '../editor/blend'
 import { applyColor, matchColor } from '../editor/colorMatch'
 import { commonCrop } from '../editor/geometry'
-import { autoMasks, centroid, dilate, erode, fillHoles, splitMask } from '../editor/masks'
-import { MaskHistory } from '../editor/history'
+import { centroid, findPeople, placeCuts, splitMask, type SplitLine } from '../editor/masks'
+import { changedPatch, MaskHistory } from '../editor/history'
 import { gaussian, plane, toGray } from '../lib/image'
 import { makeImage, rng } from './synthetic'
 
@@ -71,109 +71,79 @@ describe('matchColor', () => {
   })
 })
 
-describe('morphology', () => {
-  it('dilate/erode/fillHoles behave', () => {
-    const w = 9
-    const h = 9
-    const b = new Uint8Array(w * h)
-    b[4 * w + 4] = 1
-    const d = dilate(b, w, h, 1)
-    expect(d.reduce((a, v) => a + v, 0)).toBe(9)
-    expect(erode(d, w, h, 1).reduce((a, v) => a + v, 0)).toBe(1)
+describe('placeCuts', () => {
+  const person = (x: number, w = 36) => ({ x, y: 40, w, h: 110 })
+  /** Whether a vertical cut shows its shot at normalized x. */
+  const reveals = (line: SplitLine, x: number) => (line.side === -1 ? x > line.x : x < line.x)
+  const mid = (p: { x: number; w: number }) => (p.x + p.w / 2) / W
+  const cutsFor = (people: ({ x: number; y: number; w: number; h: number } | null)[]) =>
+    placeCuts(findPeople(people.map((p) => makeImage(W, H, p ? { person: p } : {})), W, H))
 
-    const ring = new Uint8Array(w * h)
-    for (let y = 2; y <= 6; y++) for (let x = 2; x <= 6; x++) ring[y * w + x] = y === 2 || y === 6 || x === 2 || x === 6 ? 1 : 0
-    expect(fillHoles(ring, w, h)[4 * w + 4]).toBe(1)
-  })
-})
-
-describe('autoMasks', () => {
-  const personA = { x: 30, y: 40, w: 36, h: 110 }
-  const personB = { x: 160, y: 35, w: 36, h: 110 }
-  const personC = { x: 100, y: 45, w: 30, h: 100 }
-
-  const at = (m: { data: Float32Array; w: number }, x: number, y: number) => m.data[y * m.w + x]
-
-  it('with two shots, reveals only the clone in the second shot', () => {
-    const base = makeImage(W, H, { person: personA })
-    const shot = makeImage(W, H, { person: personB })
-    const [front, mask] = autoMasks([base, shot], W, H)
-    expect(at(mask, personB.x + 18, personB.y + 55)).toBeGreaterThan(0.9)
-    expect(at(mask, personA.x + 18, personA.y + 55)).toBeLessThan(0.1)
-    expect(at(mask, 120, 10)).toBeLessThan(0.1)
-    expect(at(front, personA.x + 18, personA.y + 55)).toBeGreaterThan(0.9)
-    expect(at(front, personB.x + 18, personB.y + 55)).toBeLessThan(0.1)
+  it('puts the cut between two clones, showing the second', () => {
+    const a = person(30)
+    const b = person(160)
+    const [, cut] = cutsFor([a, b])
+    expect(reveals(cut!, mid(b))).toBe(true)
+    expect(reveals(cut!, mid(a))).toBe(false)
+    expect(cut!.x).toBeGreaterThan((a.x + a.w) / W)
+    expect(cut!.x).toBeLessThan(b.x / W)
   })
 
-  it('with two shots, separates clones standing close together', () => {
-    const left = { x: 60, y: 40, w: 36, h: 110 }
-    const right = { x: 100, y: 40, w: 36, h: 110 }
-    const [front, mask] = autoMasks([makeImage(W, H, { person: left }), makeImage(W, H, { person: right })], W, H)
-    expect(at(mask, right.x + 24, right.y + 55)).toBeGreaterThan(0.9)
-    expect(at(mask, left.x + 12, left.y + 55)).toBeLessThan(0.1)
-    expect(at(front, left.x + 12, left.y + 55)).toBeGreaterThan(0.9)
-    expect(at(front, right.x + 24, right.y + 55)).toBeLessThan(0.1)
+  it('works when the second clone stands on the left', () => {
+    const a = person(160)
+    const b = person(30)
+    const [, cut] = cutsFor([a, b])
+    expect(reveals(cut!, mid(b))).toBe(true)
+    expect(reveals(cut!, mid(a))).toBe(false)
   })
 
-  it("never lets one clone's soft edge cover a neighbouring clone", () => {
-    const a = { x: 60, y: 40, w: 36, h: 110 }
-    const b = { x: 100, y: 40, w: 36, h: 110 }
-    const c = { x: 180, y: 40, w: 30, h: 100 }
-    const masks = autoMasks([a, b, c].map((person) => makeImage(W, H, { person })), W, H)
-    // Right edge of clone A, 4px from clone B.
-    expect(at(masks[1], a.x + a.w - 1, a.y + 55)).toBeLessThan(0.05)
-    expect(at(masks[1], b.x, b.y + 55)).toBeGreaterThan(0.95)
-    const [front, mask] = autoMasks([makeImage(W, H, { person: a }), makeImage(W, H, { person: b })], W, H)
-    expect(at(mask, a.x + a.w - 1, a.y + 55)).toBeLessThan(0.05)
-    expect(at(front, b.x, b.y + 55)).toBeLessThan(0.05)
+  it('fits a cut between clones standing close together', () => {
+    const a = person(60)
+    const b = person(104)
+    const [, cut] = cutsFor([a, b])
+    expect(reveals(cut!, mid(b))).toBe(true)
+    expect(reveals(cut!, mid(a))).toBe(false)
+    expect(reveals(cut!, (a.x + a.w - 1) / W)).toBe(false)
   })
 
-  it('keeps thin, low-contrast limbs attached to the body', () => {
-    const body = { x: 150, y: 40, w: 30, h: 100 }
-    const base = makeImage(W, H)
-    const shot = makeImage(W, H, { person: body })
-    // A 2px-tall arm reaching left, only slightly different from the background.
-    for (let y = 80; y < 82; y++) {
-      for (let x = 115; x < 150; x++) {
-        const i = (y * W + x) * 4
-        for (let ch = 0; ch < 3; ch++) shot[i + ch] = base[i + ch] + 20
+  it('keeps every earlier clone visible across three shots', () => {
+    for (const xs of [
+      [20, 100, 180],
+      [180, 100, 20],
+      [100, 20, 180],
+    ]) {
+      const people = xs.map((x) => person(x, 30))
+      const cuts = cutsFor(people)
+      for (let i = 1; i < 3; i++) {
+        expect(reveals(cuts[i]!, mid(people[i]))).toBe(true)
+        for (let k = 0; k < i; k++) expect(reveals(cuts[i]!, mid(people[k]))).toBe(false)
       }
     }
-    const [, mask] = autoMasks([base, shot], W, H)
-    expect(at(mask, 120, 81)).toBeGreaterThan(0.6)
-    expect(at(mask, 135, 80)).toBeGreaterThan(0.6)
   })
 
-  it('ignores sensor noise and slight exposure drift', () => {
-    const person = { x: 150, y: 40, w: 30, h: 100 }
-    const noisy = (img: Uint8ClampedArray, seed: number, gain: number) => {
+  it('falls back to a centered cut when nothing changed', () => {
+    const [, cut] = cutsFor([null, null])
+    expect(cut!.x).toBeCloseTo(0.5)
+  })
+
+  it('is not fooled by an exposure change across the whole frame', () => {
+    const [, cut] = placeCuts(findPeople([makeImage(W, H), makeImage(W, H, { gain: 1.3 })], W, H))
+    expect(cut!.x).toBeCloseTo(0.5)
+  })
+
+  it('ignores sensor noise', () => {
+    const noisy = (img: Uint8ClampedArray, seed: number) => {
       const r = rng(seed)
-      for (let i = 0; i < img.length; i++) if ((i & 3) !== 3) img[i] = img[i] * gain + (r() - 0.5) * 16
+      for (let i = 0; i < img.length; i++) if ((i & 3) !== 3) img[i] += (r() - 0.5) * 36
       return img
     }
-    const base = noisy(makeImage(W, H), 1, 1)
-    const shot = noisy(makeImage(W, H, { person }), 2, 1.04)
-    const [front, mask] = autoMasks([base, shot], W, H)
-    let stray = 0
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        const nearPerson = x > person.x - 12 && x < person.x + person.w + 12 && y > person.y - 12 && y < person.y + person.h + 12
-        if (!nearPerson && (at(mask, x, y) > 0.5 || at(front, x, y) > 0.5)) stray++
-      }
-    }
-    expect(stray / (W * H)).toBeLessThan(0.002)
-    expect(at(mask, person.x + 15, person.y + 50)).toBeGreaterThan(0.95)
-  })
-
-  it('with three shots, uses the median background', () => {
-    const imgs = [personA, personB, personC].map((p) => makeImage(W, H, { person: p }))
-    const masks = autoMasks(imgs, W, H)
-    expect(at(masks[1], personB.x + 18, personB.y + 55)).toBeGreaterThan(0.9)
-    expect(at(masks[1], personA.x + 18, personA.y + 55)).toBeLessThan(0.1)
-    expect(at(masks[2], personC.x + 15, personC.y + 50)).toBeGreaterThan(0.9)
-    expect(at(masks[2], personB.x + 18, personB.y + 55)).toBeLessThan(0.1)
-    expect(at(masks[0], personA.x + 18, personA.y + 55)).toBeGreaterThan(0.9)
-    expect(at(masks[0], personC.x + 15, personC.y + 50)).toBeLessThan(0.1)
+    const a = person(30)
+    const b = person(160)
+    const [, cut] = placeCuts(
+      findPeople([noisy(makeImage(W, H, { person: a }), 1), noisy(makeImage(W, H, { person: b }), 2)], W, H),
+    )
+    expect(reveals(cut!, mid(b))).toBe(true)
+    expect(reveals(cut!, mid(a))).toBe(false)
   })
 })
 
@@ -284,16 +254,33 @@ describe('multibandBlend', () => {
 })
 
 describe('MaskHistory', () => {
-  it('undoes and redoes', () => {
-    const h = new MaskHistory(2)
-    let state: Uint8Array = new Uint8Array([0])
-    h.record(1, state)
-    state = new Uint8Array([1])
-    const undo = h.undo(() => state)!
-    expect(undo.data[0]).toBe(0)
-    state = undo.data
-    const redo = h.redo(() => state)!
-    expect(redo.data[0]).toBe(1)
+  it('stores only the changed rectangle', () => {
+    const before = new Uint8Array(10 * 8)
+    const after = before.slice()
+    after[3 * 10 + 4] = 200
+    after[5 * 10 + 6] = 90
+    const p = changedPatch(2, before, after, 10, 8)!
+    expect([p.layer, p.x, p.y, p.w, p.h]).toEqual([2, 4, 3, 3, 3])
+    expect(p.data.every((v) => v === 0)).toBe(true)
+    expect(changedPatch(2, before, before.slice(), 10, 8)).toBeNull()
+  })
+
+  it('undoes and redoes edits that touched several layers', () => {
+    const masks = [new Uint8Array([0, 0]), new Uint8Array([9, 9])]
+    const h = new MaskHistory()
+    const read = (p: { layer: number; x: number; y: number; w: number; h: number }) => ({
+      ...p,
+      data: masks[p.layer].slice(p.x, p.x + p.w),
+    })
+    const apply = (ps: { layer: number; x: number; w: number; data: Uint8Array }[]) =>
+      ps.forEach((p) => masks[p.layer].set(p.data, p.x))
+    const after = [new Uint8Array([0, 255]), new Uint8Array([9, 0])]
+    h.record([changedPatch(0, masks[0], after[0], 2, 1)!, changedPatch(1, masks[1], after[1], 2, 1)!])
+    masks.splice(0, 2, ...after)
+    apply(h.undo(read)!)
+    expect([...masks[0], ...masks[1]]).toEqual([0, 0, 9, 9])
+    apply(h.redo(read)!)
+    expect([...masks[0], ...masks[1]]).toEqual([0, 255, 9, 0])
     expect(h.canRedo).toBe(false)
   })
 })

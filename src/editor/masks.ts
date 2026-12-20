@@ -1,6 +1,4 @@
-import { boxBlur, gaussian, gradient, plane, toGray, type Plane } from '../lib/image'
-
-type Binary = Uint8Array
+import { boxBlur, gaussian, plane, type Plane } from '../lib/image'
 
 /** Per-pixel max channel difference between two RGBA images, lightly blurred to suppress noise. */
 export function colorDiff(a: ArrayLike<number>, b: ArrayLike<number>, w: number, h: number): Plane {
@@ -43,260 +41,69 @@ function percentile(p: Plane, q: number): number {
   return 255
 }
 
-export function threshold(p: Plane, t: number): Binary {
-  const out = new Uint8Array(p.data.length)
-  for (let i = 0; i < out.length; i++) out[i] = p.data[i] > t ? 1 : 0
-  return out
+/** A difference level that sits well above the noise between two shots. */
+function changeThreshold(diff: Plane) {
+  return Math.max(24, percentile(diff, 0.5) * 3.5 + 8)
 }
 
-/** Square dilation with radius r using running window counts. */
-export function dilate(src: Binary, w: number, h: number, r: number): Binary {
-  if (r <= 0) return src.slice()
-  const tmp = new Uint8Array(src.length)
-  const out = new Uint8Array(src.length)
+// ---- clone placement ----
+
+/** Rough horizontal position of a person, normalized 0..1. */
+export interface Person {
+  x: number
+  x0: number
+  x1: number
+  strength: number
+}
+
+/** Share of a column's height that must change before it can mark a person. */
+const MIN_COLUMN = 0.06
+/** A "person" wider than this is really a lighting change across the frame. */
+const MAX_WIDTH = 0.6
+
+/** Share of each column that changed, smoothed so a body reads as one bump. */
+function changeProfile(diff: Plane, t: number): Float32Array {
+  const { w, h, data } = diff
+  const prof: Plane = plane(w, 1)
   for (let y = 0; y < h; y++) {
-    let count = 0
-    const row = y * w
-    for (let x = 0; x <= Math.min(w - 1, r); x++) count += src[row + x]
-    for (let x = 0; x < w; x++) {
-      tmp[row + x] = count > 0 ? 1 : 0
-      const add = x + r + 1
-      const sub = x - r
-      if (add < w) count += src[row + add]
-      if (sub >= 0) count -= src[row + sub]
-    }
+    for (let x = 0; x < w; x++) if (data[y * w + x] > t) prof.data[x] += 1 / h
   }
+  return boxBlur(boxBlur(prof, Math.max(1, Math.round(w / 80))), Math.max(1, Math.round(w / 80))).data
+}
+
+/** The strongest bump in a column profile outside `skip`, with the columns it spans. */
+function findPerson(prof: Float32Array, skip?: [number, number]): Person | null {
+  const w = prof.length
+  const skipped = (x: number) => !!skip && x >= skip[0] && x <= skip[1]
+  let best = -1
+  let peak = MIN_COLUMN
   for (let x = 0; x < w; x++) {
-    let count = 0
-    for (let y = 0; y <= Math.min(h - 1, r); y++) count += tmp[y * w + x]
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = count > 0 ? 1 : 0
-      const add = y + r + 1
-      const sub = y - r
-      if (add < h) count += tmp[add * w + x]
-      if (sub >= 0) count -= tmp[sub * w + x]
+    if (!skipped(x) && prof[x] > peak) {
+      peak = prof[x]
+      best = x
     }
   }
-  return out
+  if (best < 0) return null
+  const floor = peak * 0.3
+  let x0 = best
+  let x1 = best
+  while (x0 > 0 && prof[x0 - 1] > floor && !skipped(x0 - 1)) x0--
+  while (x1 < w - 1 && prof[x1 + 1] > floor && !skipped(x1 + 1)) x1++
+  if ((x1 + 1 - x0) / w > MAX_WIDTH) return null
+  return { x: (best + 0.5) / w, x0: x0 / w, x1: (x1 + 1) / w, strength: peak }
 }
-
-export function erode(src: Binary, w: number, h: number, r: number): Binary {
-  const inv = new Uint8Array(src.length)
-  for (let i = 0; i < src.length; i++) inv[i] = src[i] ? 0 : 1
-  const d = dilate(inv, w, h, r)
-  for (let i = 0; i < d.length; i++) d[i] = d[i] ? 0 : 1
-  return d
-}
-
-/** 8-connected component labels (0 = background) and their pixel counts. */
-export function labelComponents(bin: Binary, w: number, h: number): { labels: Int32Array; areas: number[] } {
-  const labels = new Int32Array(bin.length)
-  const areas = [0]
-  const stack: number[] = []
-  let next = 1
-  for (let start = 0; start < bin.length; start++) {
-    if (!bin[start] || labels[start]) continue
-    let area = 0
-    labels[start] = next
-    stack.push(start)
-    while (stack.length) {
-      const p = stack.pop()!
-      area++
-      const x = p % w
-      const y = (p - x) / w
-      for (let dy = -1; dy <= 1; dy++) {
-        const ny = y + dy
-        if (ny < 0 || ny >= h) continue
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx
-          if (nx < 0 || nx >= w) continue
-          const q = ny * w + nx
-          if (bin[q] && !labels[q]) {
-            labels[q] = next
-            stack.push(q)
-          }
-        }
-      }
-    }
-    areas.push(area)
-    next++
-  }
-  return { labels, areas }
-}
-
-/** Fills enclosed holes (background regions not connected to the image border). */
-export function fillHoles(bin: Binary, w: number, h: number): Binary {
-  const reach = new Uint8Array(bin.length)
-  const stack: number[] = []
-  const push = (p: number) => {
-    if (!bin[p] && !reach[p]) {
-      reach[p] = 1
-      stack.push(p)
-    }
-  }
-  for (let x = 0; x < w; x++) {
-    push(x)
-    push((h - 1) * w + x)
-  }
-  for (let y = 0; y < h; y++) {
-    push(y * w)
-    push(y * w + w - 1)
-  }
-  while (stack.length) {
-    const p = stack.pop()!
-    const x = p % w
-    if (x > 0) push(p - 1)
-    if (x < w - 1) push(p + 1)
-    if (p >= w) push(p - w)
-    if (p < (h - 1) * w) push(p + w)
-  }
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < out.length; i++) out[i] = reach[i] ? 0 : 1
-  return out
-}
-
-/** Pixels above `hi`, plus every pixel above `lo` connected to one of them. */
-export function hysteresis(p: Plane, hi: number, lo: number): Binary {
-  const { w, h, data } = p
-  const out = new Uint8Array(w * h)
-  const stack = new Int32Array(w * h)
-  let top = 0
-  for (let i = 0; i < out.length; i++) {
-    if (data[i] > hi) {
-      out[i] = 1
-      stack[top++] = i
-    }
-  }
-  const visit = (q: number) => {
-    if (!out[q] && data[q] > lo) {
-      out[q] = 1
-      stack[top++] = q
-    }
-  }
-  while (top) {
-    const p = stack[--top]
-    const x = p % w
-    if (x > 0) visit(p - 1)
-    if (x < w - 1) visit(p + 1)
-    if (p >= w) visit(p - w)
-    if (p < (h - 1) * w) visit(p + w)
-  }
-  return out
-}
-
-/** Cleans a raw change map into solid blobs: joins body parts, drops tiny regions, fills holes. */
-function cleanBinary(bin: Binary, w: number, h: number): Binary {
-  const unit = Math.max(1, Math.round(Math.min(w, h) / 160))
-  const b = erode(dilate(bin, w, h, unit * 2), w, h, unit * 2)
-  const { labels, areas } = labelComponents(b, w, h)
-  const minArea = w * h * 0.0008
-  for (let i = 0; i < b.length; i++) if (b[i] && areas[labels[i]] < minArea) b[i] = 0
-  return fillHoles(b, w, h)
-}
-
-/**
- * Turns each shot's person region into a soft mask with a little breathing room, without ever
- * spilling onto another shot's person: where two regions overlap, the stronger change wins, and
- * the soft margin only grows into plain background.
- */
-function exclusiveMasks(regions: Binary[], evidence: Plane[], w: number, h: number): Plane[] {
-  const owner = new Int8Array(w * h).fill(-1)
-  for (let p = 0; p < owner.length; p++) {
-    let best = -Infinity
-    for (let i = 0; i < regions.length; i++) {
-      if (regions[i][p] && evidence[i].data[p] > best) {
-        best = evidence[i].data[p]
-        owner[p] = i
-      }
-    }
-  }
-  const unit = Math.min(w, h) / 160
-  const margin = Math.max(1, Math.round(unit * 2))
-  return regions.map((_, i) => {
-    const own = new Uint8Array(w * h)
-    for (let p = 0; p < own.length; p++) own[p] = owner[p] === i ? 1 : 0
-    const grown = dilate(own, w, h, margin)
-    const f = plane(w, h)
-    for (let p = 0; p < own.length; p++) f.data[p] = grown[p] && owner[p] < 0 ? 1 : own[p]
-    const soft = gaussian(f, Math.max(1, unit * 1.5))
-    for (let p = 0; p < own.length; p++) {
-      if (own[p]) soft.data[p] = 1
-      else if (owner[p] >= 0) soft.data[p] = 0
-    }
-    return soft
-  })
-}
-
-/**
- * Of the regions that differ between base and layer, keeps those where the person appears in the layer.
- * The image that actually contains the person at a region shows a strong silhouette edge along its border;
- * the other image just shows continuous background there.
- */
-function regionsOwnedByLayer(
-  changed: Binary,
-  base: ArrayLike<number>,
-  layer: ArrayLike<number>,
-  w: number,
-  h: number,
-): Binary {
-  const gBase = boxBlur(gradient(toGray(base, w, h)), 2)
-  const gLayer = boxBlur(gradient(toGray(layer, w, h)), 2)
-  const { labels, areas } = labelComponents(changed, w, h)
-  const lean = layerLean(changed, base, layer, w, h)
-  const leanPos = new Float64Array(areas.length)
-  const scoreBase = new Float64Array(areas.length)
-  const scoreLayer = new Float64Array(areas.length)
-  const count = new Float64Array(areas.length)
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const p = y * w + x
-      const l = labels[p]
-      if (!l) continue
-      if (labels[p - 1] && labels[p + 1] && labels[p - w] && labels[p + w]) continue
-      scoreBase[l] += gBase.data[p]
-      scoreLayer[l] += gLayer.data[p]
-      count[l]++
-    }
-  }
-  for (let i = 0; i < changed.length; i++) if (labels[i] && lean.data[i] > 0) leanPos[labels[i]]++
-
-  // A region holding both people (they stood close together) is split pixel by pixel;
-  // otherwise the whole region goes to whichever image shows the person's outline.
-  const out = new Uint8Array(changed.length)
-  const split = new Uint8Array(changed.length)
-  let anySplit = false
-  for (let i = 0; i < out.length; i++) {
-    const l = labels[i]
-    if (!l) continue
-    const f = leanPos[l] / areas[l]
-    if (f > MIXED && f < 1 - MIXED) {
-      split[i] = lean.data[i] > 0 ? 1 : 0
-      anySplit = true
-    } else if (scoreLayer[l] >= scoreBase[l]) {
-      out[i] = 1
-    }
-  }
-  if (anySplit) {
-    const cleaned = cleanBinary(split, w, h)
-    for (let i = 0; i < out.length; i++) if (cleaned[i] && changed[i]) out[i] = 1
-  }
-  return out
-}
-
-/** Share of a region that must belong to each image before the region is treated as two people. */
-const MIXED = 0.2
 
 /**
  * Positive where the layer, rather than the base, looks like the odd one out against the
- * surrounding background. The background inside changed regions is filled in from the
+ * surrounding background. The background inside changed areas is filled in from the
  * unchanged pixels around them (normalized convolution).
  */
-function layerLean(changed: Binary, base: ArrayLike<number>, layer: ArrayLike<number>, w: number, h: number): Plane {
+function layerLean(diff: Plane, t: number, base: ArrayLike<number>, layer: ArrayLike<number>, w: number, h: number): Plane {
   const sigma = Math.min(w, h) / 12
   const weight = plane(w, h)
   const chans = [plane(w, h), plane(w, h), plane(w, h)]
   for (let p = 0; p < w * h; p++) {
-    if (changed[p]) continue
+    if (diff.data[p] > t) continue
     weight.data[p] = 1
     for (let c = 0; c < 3; c++) chans[c].data[p] = base[p * 4 + c]
   }
@@ -304,7 +111,7 @@ function layerLean(changed: Binary, base: ArrayLike<number>, layer: ArrayLike<nu
   const bg = chans.map((ch) => gaussian(ch, sigma).data)
   const lean = plane(w, h)
   for (let p = 0; p < w * h; p++) {
-    if (!changed[p] || gw[p] < 1e-3) continue
+    if (diff.data[p] <= t || gw[p] < 1e-3) continue
     let dl = 0
     let db = 0
     for (let c = 0; c < 3; c++) {
@@ -314,45 +121,75 @@ function layerLean(changed: Binary, base: ArrayLike<number>, layer: ArrayLike<nu
     }
     lean.data[p] = dl - db
   }
-  const smooth = boxBlur(lean, Math.max(1, Math.round(Math.min(w, h) / 100)))
-  for (let p = 0; p < w * h; p++) if (!changed[p]) smooth.data[p] = 0
-  return smooth
+  return lean
+}
+
+function leanWithin(lean: Plane, person: Person) {
+  const { w, h, data } = lean
+  const x0 = Math.floor(person.x0 * w)
+  const x1 = Math.ceil(person.x1 * w)
+  let sum = 0
+  for (let y = 0; y < h; y++) for (let x = x0; x < x1; x++) sum += data[y * w + x]
+  return sum
 }
 
 /**
- * Where two images differ. Clear differences seed the region, which then grows through fainter
- * ones connected to it, so low-contrast parts of a person (clothes close to the background
- * color, thin arms) stay attached.
+ * Roughly where the person in each shot stands. Only a horizontal position is needed to place
+ * straight cuts, which is far more dependable than tracing outlines. `images` are aligned RGBA
+ * buffers of equal size; index 0 is the base. Unknown positions are null.
  */
-function changedRegion(a: ArrayLike<number>, b: ArrayLike<number>, w: number, h: number) {
-  const diff = colorDiff(a, b, w, h)
-  const t = Math.max(24, percentile(diff, 0.5) * 3.5 + 8)
-  const region = cleanBinary(hysteresis(diff, t, Math.max(10, t * 0.45)), w, h)
-  return { region, diff }
-}
-
-/**
- * Detects where the person in each shot is. `images` are RGBA buffers of equal size, already
- * aligned; index 0 is the base. Returns one soft mask per image.
- */
-export function autoMasks(images: ArrayLike<number>[], w: number, h: number): Plane[] {
-  if (images.length < 2) return [plane(w, h)]
+export function findPeople(images: ArrayLike<number>[], w: number, h: number): (Person | null)[] {
+  if (images.length < 2) return images.map(() => null)
   if (images.length >= 3) {
     const background = medianImage(images, w, h)
-    const found = images.map((img) => changedRegion(img, background, w, h))
-    return exclusiveMasks(
-      found.map((f) => f.region),
-      found.map((f) => f.diff),
-      w,
-      h,
-    )
+    return images.map((img) => {
+      const diff = colorDiff(img, background, w, h)
+      return findPerson(changeProfile(diff, changeThreshold(diff)))
+    })
   }
-  const { region: changed, diff } = changedRegion(images[1], images[0], w, h)
-  const owned = regionsOwnedByLayer(changed, images[0], images[1], w, h)
-  const baseOwned = new Uint8Array(changed.length)
-  for (let i = 0; i < changed.length; i++) baseOwned[i] = changed[i] && !owned[i] ? 1 : 0
-  return exclusiveMasks([baseOwned, owned], [diff, diff], w, h)
+  // With two shots both people show up in one difference map; work out whose is whose.
+  const [base, layer] = images
+  const diff = colorDiff(layer, base, w, h)
+  const t = changeThreshold(diff)
+  const prof = changeProfile(diff, t)
+  const a = findPerson(prof)
+  if (!a) return [null, null]
+  const pad = Math.round(w * 0.02)
+  const b = findPerson(prof, [Math.floor(a.x0 * w) - pad, Math.ceil(a.x1 * w) + pad])
+  const lean = layerLean(diff, t, base, layer, w, h)
+  if (!b || b.strength < a.strength * 0.35) return leanWithin(lean, a) > 0 ? [null, a] : [a, null]
+  return leanWithin(lean, a) >= leanWithin(lean, b) ? [b, a] : [a, b]
 }
+
+const VERTICAL = Math.PI / 2
+/** Gap left between a clone and a cut when no other clone is nearby. */
+const MARGIN = 0.04
+
+const clamp01 = (v: number) => Math.min(0.98, Math.max(0.02, v))
+
+/**
+ * A straight cut for each non-base shot (index 0 is null) that shows its person without hiding
+ * the people of the shots beneath it. Later shots stack on top of earlier ones, so only earlier
+ * people need to be kept clear.
+ */
+export function placeCuts(people: (Person | null)[]): (SplitLine | null)[] {
+  const n = people.length
+  return people.map((me, i) => {
+    if (i === 0) return null
+    if (!me) return { x: n === 2 ? 0.5 : i / n, y: 0.5, angle: VERTICAL, side: -1 }
+    const lower = people.slice(0, i).filter((p): p is Person => !!p)
+    const leftOf = lower.filter((p) => p.x < me.x)
+    const rightOf = lower.filter((p) => p.x >= me.x)
+    const rightCut = leftOf.length ? (Math.max(...leftOf.map((p) => p.x1)) + me.x0) / 2 : me.x0 - MARGIN
+    const leftCut = rightOf.length ? (me.x1 + Math.min(...rightOf.map((p) => p.x0))) / 2 : me.x1 + MARGIN
+    const revealRight = rightOf.length !== leftOf.length ? rightOf.length < leftOf.length : me.x >= 0.5
+    return revealRight
+      ? { x: clamp01(rightCut), y: 0.5, angle: VERTICAL, side: -1 }
+      : { x: clamp01(leftCut), y: 0.5, angle: VERTICAL, side: 1 }
+  })
+}
+
+// ---- split lines ----
 
 export interface SplitLine {
   /** Point on the line, normalized 0..1 in the mask frame. */

@@ -23,27 +23,23 @@ interface BrushSettings {
 }
 
 const TOOLS: { id: Tool; label: string; icon: IconName }[] = [
-  { id: 'auto', label: 'Auto', icon: 'wand' },
   { id: 'split', label: 'Split', icon: 'split' },
   { id: 'reveal', label: 'Reveal', icon: 'brush' },
-  { id: 'hide', label: 'Hide', icon: 'eraser' },
+  { id: 'hide', label: 'Erase', icon: 'eraser' },
 ]
 
-const TOOL_HINTS: Record<Tool, string> = {
-  auto: 'Each clone was found automatically. Pick a tool to fine-tune.',
-  split: 'Drag to move the cut. Twist the handle to angle it.',
-  reveal: 'Paint to bring this shot in.',
-  hide: 'Paint to wipe this shot away.',
-}
+const START_HINT = 'A cut was placed between your clones. Drag it, twist it, or tap Flip.'
 
-const BASE_HINTS: Record<Tool, string> = {
-  auto: 'Shot 1 sits behind the others. Re-detect brings its clone back in front.',
-  split: 'Drag the cut. Shot 1 stays in front on the numbered side.',
-  reveal: 'Paint to bring shot 1 back in front.',
-  hide: 'Paint to let the other shots show through again.',
+function hintFor(tool: Tool, layer: number) {
+  const shot = `shot ${layer + 1}`
+  if (tool === 'split') {
+    return layer === 0
+      ? 'Drag the cut. Shot 1 comes to the front on the numbered side.'
+      : 'Drag to move the cut. Twist the handle to angle it.'
+  }
+  if (tool === 'reveal') return `Paint to bring ${shot} to the front.`
+  return `Paint to remove ${shot} and show what's beneath.`
 }
-
-const hintFor = (tool: Tool, layer: number) => (layer === 0 ? BASE_HINTS : TOOL_HINTS)[tool]
 
 function loadBrush(): BrushSettings {
   const fallback = { size: 56, softness: 0.55, splitSoftness: 0.12 }
@@ -67,7 +63,7 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
   const [engine, setEngine] = useState<EditorEngine | null>(null)
   const [, bump] = useReducer((x: number) => x + 1, 0)
 
-  const [tool, setTool] = useState<Tool>('auto')
+  const [tool, setTool] = useState<Tool>('split')
   const [brush, setBrush] = useState(loadBrush)
   const [thumbs, setThumbs] = useState<string[]>([])
   const [hint, setHint] = useState<string | null>(null)
@@ -141,13 +137,10 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
           if (baseMask) await eng.loadMask(0, baseMask)
         } else {
           await new Promise((r) => setTimeout(r, 30))
-          eng.runAuto(
-            others.map((_, i) => i + 1),
-            false,
-          )
+          eng.resetCuts(brushRef.current.splitSoftness, false)
           p = { ...p, maskSize: { w: prepared.w, h: prepared.h } }
           p.shots.forEach((_, i) => dirty.current.add(i))
-          setHint(TOOL_HINTS.auto)
+          setHint(START_HINT)
         }
         if (cancelled) return
         projectRef.current = p
@@ -209,7 +202,6 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
     })
     ro.observe(container)
 
-    let panLast: Point | null = null
     let splitDrag: { start: Point; line: SplitLine } | null = null
 
     const showLoupe = (p: Point | null) => {
@@ -233,20 +225,17 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
           const b = brushRef.current
           engine.beginStroke(p.x, p.y, t, b.size / 2, b.softness)
           showLoupe(p)
-        } else if (t === 'split') {
+        } else {
           engine.beginSplitEdit()
           splitDrag = { start: p, line: engine.splitFor(engine.active) }
           engine.applySplit(splitDrag.line, brushRef.current.splitSoftness)
-        } else {
-          panLast = p
         }
       },
       onMove(p, points) {
-        const t = toolRef.current
         if (engine.painting) {
           for (const q of points) engine.strokeTo(q.x, q.y)
           showLoupe(p)
-        } else if (t === 'split' && splitDrag) {
+        } else if (splitDrag) {
           const s = engine.view.scale
           const line = {
             ...splitDrag.line,
@@ -254,23 +243,18 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
             y: Math.min(1, Math.max(0, splitDrag.line.y + (p.y - splitDrag.start.y) / s / engine.h)),
           }
           engine.applySplit(line, brushRef.current.splitSoftness)
-        } else if (panLast) {
-          engine.pan(p.x - panLast.x, p.y - panLast.y)
-          panLast = p
         }
       },
       onEnd() {
         if (engine.painting) engine.endStroke()
         if (splitDrag) engine.endSplitEdit()
         splitDrag = null
-        panLast = null
         showLoupe(null)
       },
       onCancel() {
         if (engine.painting) engine.cancelStroke()
         if (splitDrag) engine.cancelSplitEdit()
         splitDrag = null
-        panLast = null
         showLoupe(null)
       },
       onPinch(c, factor, dx, dy) {
@@ -304,15 +288,18 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
   const selectLayer = (i: number) => {
     if (!engine || i === engine.active) return
     engine.setActive(i)
-    setHint(hintFor(tool, i))
+    // Shot 1 is the backdrop: there is nothing beneath it to erase down to.
+    const next = i === 0 && tool === 'hide' ? 'reveal' : tool
+    setTool(next)
+    setHint(hintFor(next, i))
   }
 
-  const reDetect = () => {
+  const resetCuts = () => {
     if (!engine) return
-    const layer = engine.active
-    engine.runAuto([layer])
-    if (layer > 0) setToast('Re-detected')
-    else setToast(engine.maskStats(0) ? 'Shot 1 brought to front' : 'No one found in shot 1')
+    setSettingsOpen(false)
+    engine.resetCuts(brush.splitSoftness)
+    setTool('split')
+    setHint(START_HINT)
   }
 
   const flipSplit = () => {
@@ -487,14 +474,6 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
         </div>
 
         <div className="context-row" key={tool}>
-          {tool === 'auto' && (
-            <>
-              <span className="context-text">Shot {active + 1} is selected</span>
-              <button className="pill-btn small" onClick={reDetect}>
-                <Icon name="wand" size={16} /> Re-detect
-              </button>
-            </>
-          )}
           {tool === 'split' && (
             <>
               <label className="slider-field">
@@ -534,7 +513,12 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
 
         <div className="tool-row">
           {TOOLS.map((t) => (
-            <button key={t.id} className={`tool ${tool === t.id ? 'on' : ''}`} onClick={() => selectTool(t.id)}>
+            <button
+              key={t.id}
+              className={`tool ${tool === t.id ? 'on' : ''}`}
+              onClick={() => selectTool(t.id)}
+              disabled={t.id === 'hide' && active === 0}
+            >
               <Icon name={t.icon} size={22} />
               <span>{t.label}</span>
             </button>
@@ -568,6 +552,9 @@ export function EditScreen({ projectId, onClose, onReshoot }: Props) {
               }}
             >
               <Icon name="camera" size={20} /> Add or retake shots
+            </button>
+            <button className="sheet-btn" onClick={resetCuts}>
+              <Icon name="split" size={20} /> Reset cuts
             </button>
             <button className="sheet-btn cancel" onClick={() => setSettingsOpen(false)}>
               Done

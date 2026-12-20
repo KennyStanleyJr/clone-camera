@@ -1,12 +1,13 @@
 import { ctx2d, drawScaled, fitSize, loadBitmap, closeBitmap, makeCanvas, releaseCanvas, toBlob } from '../lib/canvas'
 import type { Plane } from '../lib/image'
-import { MaskHistory } from './history'
-import { autoMasks, centroid, splitMask, type SplitLine } from './masks'
+import { changedPatch, MaskHistory, type MaskPatch } from './history'
+import { centroid, findPeople, placeCuts, splitMask, type SplitLine } from './masks'
 
-export type Tool = 'auto' | 'split' | 'reveal' | 'hide'
+export type Tool = 'split' | 'reveal' | 'hide'
 export type BrushMode = 'reveal' | 'hide'
 
-const AUTO_MAX = 640
+/** Size the shots are analyzed at when placing the first cuts. */
+const ANALYZE_MAX = 480
 const TINT = 'rgb(150, 130, 255)'
 
 export interface View {
@@ -21,7 +22,9 @@ interface Stroke {
   radius: number
   hardness: number
   last: { x: number; y: number }
-  before: Uint8Array
+  /** Layers that sit over `layer` and are cleared where it is revealed. */
+  covers: number[]
+  before: Map<number, Uint8Array>
 }
 
 /** Normalized center and horizontal extent of the >50% part of a 0..1 mask, or null when empty. */
@@ -76,7 +79,7 @@ export class EditorEngine {
   private tintDirty = true
   private raf = 0
   private stroke: Stroke | null = null
-  private splitBefore: Uint8Array | null = null
+  private splitBefore: { alpha: Uint8Array; line: SplitLine | null } | null = null
   private small: { data: Uint8ClampedArray[]; w: number; h: number } | null = null
 
   constructor(layers: HTMLCanvasElement[], w: number, h: number) {
@@ -207,14 +210,42 @@ export class EditorEngine {
     this.compositeDirty = false
   }
 
+  /** Tints where the active shot actually shows in the photo, after everything stacked over it. */
   private renderTint() {
     const ctx = ctx2d(this.tint)
+    const active = this.active
     ctx.globalCompositeOperation = 'copy'
     ctx.fillStyle = TINT
     ctx.fillRect(0, 0, this.w, this.h)
-    ctx.globalCompositeOperation = 'destination-in'
-    ctx.drawImage(this.masks[this.active], 0, 0)
+    if (active > 0) {
+      ctx.globalCompositeOperation = 'destination-in'
+      ctx.drawImage(this.masks[active], 0, 0)
+    }
+    ctx.globalCompositeOperation = 'destination-out'
+    for (const layer of this.coversOf(active)) ctx.drawImage(this.masks[layer], 0, 0)
+    if (active === 0) {
+      const tctx = ctx2d(this.tmp)
+      tctx.globalCompositeOperation = 'copy'
+      tctx.fillStyle = TINT
+      tctx.fillRect(0, 0, this.w, this.h)
+      tctx.globalCompositeOperation = 'destination-in'
+      tctx.drawImage(this.masks[0], 0, 0)
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.drawImage(this.tmp, 0, 0)
+    }
+    ctx.globalCompositeOperation = 'source-over'
     this.tintDirty = false
+  }
+
+  /**
+   * Layers drawn over `layer`: every later shot, plus the base's in-front mask. For the base
+   * itself, every other shot (its in-front mask is handled separately).
+   */
+  private coversOf(layer: number): number[] {
+    const out: number[] = []
+    for (let i = Math.max(1, layer + 1); i < this.layers.length; i++) out.push(i)
+    if (layer > 0) out.push(0)
+    return out
   }
 
   render() {
@@ -368,11 +399,45 @@ export class EditorEngine {
     this.onMaskChanged?.(layer)
   }
 
-  // ---- auto masks ----
+  private readPatch(p: MaskPatch): MaskPatch {
+    const src = ctx2d(this.masks[p.layer]).getImageData(p.x, p.y, p.w, p.h).data
+    const data = new Uint8Array(p.w * p.h)
+    for (let i = 0; i < data.length; i++) data[i] = src[i * 4 + 3]
+    return { ...p, data, line: this.splitLines[p.layer] }
+  }
+
+  private writePatch(p: MaskPatch) {
+    const img = new ImageData(p.w, p.h)
+    for (let i = 0; i < p.data.length; i++) {
+      const j = i * 4
+      img.data[j] = 255
+      img.data[j + 1] = 255
+      img.data[j + 2] = 255
+      img.data[j + 3] = p.data[i]
+    }
+    ctx2d(this.masks[p.layer]).putImageData(img, p.x, p.y)
+    this.splitLines[p.layer] = p.line ?? null
+    this.maskChanged(p.layer)
+  }
+
+  /** Records the edit from `before` to the current masks as one undo step. */
+  private recordEdit(before: Map<number, Uint8Array>, lines: Map<number, SplitLine | null>) {
+    const patches: MaskPatch[] = []
+    for (const [layer, alpha] of before) {
+      const patch = changedPatch(layer, alpha, this.getMaskAlpha(layer), this.w, this.h)
+      if (!patch) continue
+      patch.line = lines.get(layer) ?? null
+      patches.push(patch)
+      this.onMaskChanged?.(layer)
+    }
+    this.history.record(patches)
+  }
+
+  // ---- first cuts ----
 
   private smallImages() {
     if (!this.small) {
-      const s = fitSize(this.w, this.h, AUTO_MAX)
+      const s = fitSize(this.w, this.h, ANALYZE_MAX)
       const data = this.layers.map((c) => {
         const small = drawScaled(c, s.w, s.h)
         const d = ctx2d(small, { willReadFrequently: true }).getImageData(0, 0, s.w, s.h).data
@@ -384,15 +449,26 @@ export class EditorEngine {
     return this.small
   }
 
-  /** Detects the person in each given layer and replaces those masks. */
-  runAuto(layers: number[], recordHistory = true) {
+  /**
+   * Starts every shot over with one straight cut placed between the clones, and sends the base
+   * back behind the others.
+   */
+  resetCuts(softness: number, recordHistory = true) {
     const { data, w, h } = this.smallImages()
-    const planes = autoMasks(data, w, h)
-    for (const layer of layers) {
-      if (recordHistory) this.history.record(layer, this.getMaskAlpha(layer))
-      this.setMaskFromPlane(layer, planes[layer])
-      this.splitLines[layer] = null
+    const cuts = placeCuts(findPeople(data, w, h))
+    const before = new Map<number, Uint8Array>()
+    const lines = new Map<number, SplitLine | null>()
+    if (recordHistory) {
+      this.masks.forEach((_, i) => {
+        before.set(i, this.getMaskAlpha(i))
+        lines.set(i, this.splitLines[i])
+      })
     }
+    ctx2d(this.masks[0]).clearRect(0, 0, this.w, this.h)
+    this.splitLines[0] = null
+    this.maskChanged(0)
+    cuts.forEach((line, i) => line && this.drawSplit(i, line, softness))
+    if (recordHistory) this.recordEdit(before, lines)
     this.emit()
   }
 
@@ -409,19 +485,27 @@ export class EditorEngine {
 
   // ---- brush ----
 
+  /**
+   * Reveal brings the active shot to the front where painted, clearing whatever sits over it.
+   * Hide takes the active shot away, letting the shots beneath show through.
+   */
   beginStroke(sx: number, sy: number, mode: BrushMode, screenRadius: number, softness: number) {
     const layer = this.active
     const p = this.screenToImage(sx, sy)
+    // The base's in-front mask is already on top of everything, so it needs nothing cleared.
+    const covers = mode === 'reveal' && layer > 0 ? this.coversOf(layer) : []
+    const before = new Map<number, Uint8Array>()
+    for (const l of [layer, ...covers]) before.set(l, this.getMaskAlpha(l))
     this.stroke = {
       layer,
       mode,
       radius: screenRadius / this.view.scale,
       hardness: Math.max(0, Math.min(0.98, 1 - softness)),
       last: p,
-      before: this.getMaskAlpha(layer),
+      covers,
+      before,
     }
     this.cursor = { ...p, r: this.stroke.radius }
-    this.splitLines[layer] = null
     this.showMask = true
     this.dab(p.x, p.y)
     this.requestRender(true)
@@ -452,9 +536,13 @@ export class EditorEngine {
     this.stroke = null
     this.cursor = null
     this.showMask = false
-    this.history.record(s.layer, s.before)
+    const lines = new Map<number, SplitLine | null>()
+    for (const l of s.before.keys()) {
+      lines.set(l, this.splitLines[l])
+      this.splitLines[l] = null
+    }
+    this.recordEdit(s.before, lines)
     this.requestRender(true)
-    this.onMaskChanged?.(s.layer)
     this.emit()
   }
 
@@ -465,7 +553,7 @@ export class EditorEngine {
     this.stroke = null
     this.cursor = null
     this.showMask = false
-    this.putMaskAlpha(s.layer, s.before)
+    for (const [l, alpha] of s.before) this.putMaskAlpha(l, alpha)
   }
 
   get painting() {
@@ -474,17 +562,21 @@ export class EditorEngine {
 
   private dab(x: number, y: number) {
     const s = this.stroke!
-    const ctx = ctx2d(this.masks[s.layer])
-    const g = ctx.createRadialGradient(x, y, s.radius * s.hardness, x, y, s.radius)
-    g.addColorStop(0, 'rgba(255,255,255,1)')
-    g.addColorStop(0.5, 'rgba(255,255,255,0.6)')
-    g.addColorStop(1, 'rgba(255,255,255,0)')
-    ctx.globalCompositeOperation = s.mode === 'reveal' ? 'source-over' : 'destination-out'
-    ctx.fillStyle = g
-    ctx.beginPath()
-    ctx.arc(x, y, s.radius, 0, Math.PI * 2)
-    ctx.fill()
-    ctx.globalCompositeOperation = 'source-over'
+    const paint = (layer: number, op: GlobalCompositeOperation) => {
+      const ctx = ctx2d(this.masks[layer])
+      const g = ctx.createRadialGradient(x, y, s.radius * s.hardness, x, y, s.radius)
+      g.addColorStop(0, 'rgba(255,255,255,1)')
+      g.addColorStop(0.5, 'rgba(255,255,255,0.6)')
+      g.addColorStop(1, 'rgba(255,255,255,0)')
+      ctx.globalCompositeOperation = op
+      ctx.fillStyle = g
+      ctx.beginPath()
+      ctx.arc(x, y, s.radius, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.globalCompositeOperation = 'source-over'
+    }
+    paint(s.layer, s.mode === 'reveal' ? 'source-over' : 'destination-out')
+    for (const layer of s.covers) paint(layer, 'destination-out')
   }
 
   // ---- split line ----
@@ -499,14 +591,9 @@ export class EditorEngine {
   }
 
   private defaultSplit(layer: number): SplitLine {
-    // Start the cut just beside the detected clone, on the side facing the middle of the frame,
-    // so it doesn't slice through the person. Side +1 reveals the left of a vertical line.
-    // The base's mask is usually empty, so look for its person directly.
-    let stats = this.maskStats(layer)
-    if (!stats && layer === 0) {
-      const { data, w, h } = this.smallImages()
-      stats = planeStats(autoMasks(data, w, h)[0])
-    }
+    // Start the cut just beside the shot's visible area, on the side facing the middle of the
+    // frame, so it doesn't slice through it. Side +1 reveals the left of a vertical line.
+    const stats = this.maskStats(layer)
     if (!stats) return { x: 0.5, y: 0.5, angle: Math.PI / 2, side: 1 }
     const gap = 0.03
     return stats.x < 0.5
@@ -515,50 +602,52 @@ export class EditorEngine {
   }
 
   beginSplitEdit() {
-    this.splitBefore = this.getMaskAlpha(this.active)
+    this.splitBefore = { alpha: this.getMaskAlpha(this.active), line: this.splitLines[this.active] }
   }
 
   applySplit(line: SplitLine, softness: number) {
-    const layer = this.active
-    this.splitLines[layer] = line
-    const s = fitSize(this.w, this.h, 720)
-    const feather = (1 + softness * Math.min(s.w, s.h) * 0.3)
-    this.setMaskFromPlane(layer, splitMask(s.w, s.h, line, feather))
+    this.drawSplit(this.active, line, softness)
     this.emit()
   }
 
+  private drawSplit(layer: number, line: SplitLine, softness: number) {
+    this.splitLines[layer] = line
+    const s = fitSize(this.w, this.h, 720)
+    const feather = 1 + softness * Math.min(s.w, s.h) * 0.3
+    this.setMaskFromPlane(layer, splitMask(s.w, s.h, line, feather))
+  }
+
   cancelSplitEdit() {
-    if (!this.splitBefore) return
-    this.putMaskAlpha(this.active, this.splitBefore)
+    const before = this.splitBefore
+    if (!before) return
+    this.putMaskAlpha(this.active, before.alpha)
     this.splitBefore = null
-    this.splitLines[this.active] = null
+    this.splitLines[this.active] = before.line
     this.emit()
   }
 
   endSplitEdit() {
-    if (this.splitBefore) {
-      this.history.record(this.active, this.splitBefore)
-      this.splitBefore = null
-      this.emit()
-    }
+    const before = this.splitBefore
+    if (!before) return
+    this.splitBefore = null
+    this.recordEdit(new Map([[this.active, before.alpha]]), new Map([[this.active, before.line]]))
+    this.emit()
   }
 
   // ---- history ----
 
   undo() {
-    const entry = this.history.undo((l) => this.getMaskAlpha(l))
-    if (entry) {
-      this.putMaskAlpha(entry.layer, entry.data)
-      this.splitLines[entry.layer] = null
+    const step = this.history.undo((p) => this.readPatch(p))
+    if (step) {
+      step.forEach((p) => this.writePatch(p))
       this.emit()
     }
   }
 
   redo() {
-    const entry = this.history.redo((l) => this.getMaskAlpha(l))
-    if (entry) {
-      this.putMaskAlpha(entry.layer, entry.data)
-      this.splitLines[entry.layer] = null
+    const step = this.history.redo((p) => this.readPatch(p))
+    if (step) {
+      step.forEach((p) => this.writePatch(p))
       this.emit()
     }
   }

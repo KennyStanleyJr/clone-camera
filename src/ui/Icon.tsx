@@ -34,12 +34,6 @@ const paths = {
       <circle cx="12" cy="12" r="3" />
     </>
   ),
-  wand: (
-    <>
-      <path d="M4 20L15 9M13 7l4 4" />
-      <path d="M18 3v3M16.5 4.5h3M20 9.5v2M19 10.5h2M9 3.5v2M8 4.5h2" />
-    </>
-  ),
   split: (
     <>
       <rect x="4" y="4" width="16" height="16" rx="3" />
