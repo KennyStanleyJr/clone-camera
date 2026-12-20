@@ -155,24 +155,76 @@ export function fillHoles(bin: Binary, w: number, h: number): Binary {
   return out
 }
 
-/** Cleans a raw change map into solid blobs: removes speckle, joins body parts, drops tiny regions. */
+/** Pixels above `hi`, plus every pixel above `lo` connected to one of them. */
+export function hysteresis(p: Plane, hi: number, lo: number): Binary {
+  const { w, h, data } = p
+  const out = new Uint8Array(w * h)
+  const stack = new Int32Array(w * h)
+  let top = 0
+  for (let i = 0; i < out.length; i++) {
+    if (data[i] > hi) {
+      out[i] = 1
+      stack[top++] = i
+    }
+  }
+  const visit = (q: number) => {
+    if (!out[q] && data[q] > lo) {
+      out[q] = 1
+      stack[top++] = q
+    }
+  }
+  while (top) {
+    const p = stack[--top]
+    const x = p % w
+    if (x > 0) visit(p - 1)
+    if (x < w - 1) visit(p + 1)
+    if (p >= w) visit(p - w)
+    if (p < (h - 1) * w) visit(p + w)
+  }
+  return out
+}
+
+/** Cleans a raw change map into solid blobs: joins body parts, drops tiny regions, fills holes. */
 function cleanBinary(bin: Binary, w: number, h: number): Binary {
   const unit = Math.max(1, Math.round(Math.min(w, h) / 160))
-  let b = dilate(erode(bin, w, h, 1), w, h, 1)
-  b = erode(dilate(b, w, h, unit * 3), w, h, unit * 3)
+  const b = erode(dilate(bin, w, h, unit * 2), w, h, unit * 2)
   const { labels, areas } = labelComponents(b, w, h)
-  const minArea = w * h * 0.0015
+  const minArea = w * h * 0.0008
   for (let i = 0; i < b.length; i++) if (b[i] && areas[labels[i]] < minArea) b[i] = 0
   return fillHoles(b, w, h)
 }
 
-/** Turns a binary region into a soft 0..1 mask with a little breathing room around it. */
-export function softenRegion(bin: Binary, w: number, h: number): Plane {
+/**
+ * Turns each shot's person region into a soft mask with a little breathing room, without ever
+ * spilling onto another shot's person: where two regions overlap, the stronger change wins, and
+ * the soft margin only grows into plain background.
+ */
+function exclusiveMasks(regions: Binary[], evidence: Plane[], w: number, h: number): Plane[] {
+  const owner = new Int8Array(w * h).fill(-1)
+  for (let p = 0; p < owner.length; p++) {
+    let best = -Infinity
+    for (let i = 0; i < regions.length; i++) {
+      if (regions[i][p] && evidence[i].data[p] > best) {
+        best = evidence[i].data[p]
+        owner[p] = i
+      }
+    }
+  }
   const unit = Math.min(w, h) / 160
-  const grown = dilate(bin, w, h, Math.max(1, Math.round(unit * 2.5)))
-  const f = plane(w, h)
-  for (let i = 0; i < grown.length; i++) f.data[i] = grown[i]
-  return gaussian(f, Math.max(1, unit * 1.5))
+  const margin = Math.max(1, Math.round(unit * 2))
+  return regions.map((_, i) => {
+    const own = new Uint8Array(w * h)
+    for (let p = 0; p < own.length; p++) own[p] = owner[p] === i ? 1 : 0
+    const grown = dilate(own, w, h, margin)
+    const f = plane(w, h)
+    for (let p = 0; p < own.length; p++) f.data[p] = grown[p] && owner[p] < 0 ? 1 : own[p]
+    const soft = gaussian(f, Math.max(1, unit * 1.5))
+    for (let p = 0; p < own.length; p++) {
+      if (own[p]) soft.data[p] = 1
+      else if (owner[p] >= 0) soft.data[p] = 0
+    }
+    return soft
+  })
 }
 
 /**
@@ -267,10 +319,16 @@ function layerLean(changed: Binary, base: ArrayLike<number>, layer: ArrayLike<nu
   return smooth
 }
 
-function changedRegion(a: ArrayLike<number>, b: ArrayLike<number>, w: number, h: number): Binary {
+/**
+ * Where two images differ. Clear differences seed the region, which then grows through fainter
+ * ones connected to it, so low-contrast parts of a person (clothes close to the background
+ * color, thin arms) stay attached.
+ */
+function changedRegion(a: ArrayLike<number>, b: ArrayLike<number>, w: number, h: number) {
   const diff = colorDiff(a, b, w, h)
   const t = Math.max(24, percentile(diff, 0.5) * 3.5 + 8)
-  return cleanBinary(threshold(diff, t), w, h)
+  const region = cleanBinary(hysteresis(diff, t, Math.max(10, t * 0.45)), w, h)
+  return { region, diff }
 }
 
 /**
@@ -281,13 +339,19 @@ export function autoMasks(images: ArrayLike<number>[], w: number, h: number): Pl
   if (images.length < 2) return [plane(w, h)]
   if (images.length >= 3) {
     const background = medianImage(images, w, h)
-    return images.map((img) => softenRegion(changedRegion(img, background, w, h), w, h))
+    const found = images.map((img) => changedRegion(img, background, w, h))
+    return exclusiveMasks(
+      found.map((f) => f.region),
+      found.map((f) => f.diff),
+      w,
+      h,
+    )
   }
-  const changed = changedRegion(images[1], images[0], w, h)
+  const { region: changed, diff } = changedRegion(images[1], images[0], w, h)
   const owned = regionsOwnedByLayer(changed, images[0], images[1], w, h)
   const baseOwned = new Uint8Array(changed.length)
   for (let i = 0; i < changed.length; i++) baseOwned[i] = changed[i] && !owned[i] ? 1 : 0
-  return [softenRegion(baseOwned, w, h), softenRegion(owned, w, h)]
+  return exclusiveMasks([baseOwned, owned], [diff, diff], w, h)
 }
 
 export interface SplitLine {

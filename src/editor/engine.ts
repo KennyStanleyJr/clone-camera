@@ -6,7 +6,7 @@ import { autoMasks, centroid, splitMask, type SplitLine } from './masks'
 export type Tool = 'auto' | 'split' | 'reveal' | 'hide'
 export type BrushMode = 'reveal' | 'hide'
 
-const AUTO_MAX = 400
+const AUTO_MAX = 640
 const TINT = 'rgb(150, 130, 255)'
 
 export interface View {

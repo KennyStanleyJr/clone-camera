@@ -6,7 +6,7 @@ import { commonCrop } from '../editor/geometry'
 import { autoMasks, centroid, dilate, erode, fillHoles, splitMask } from '../editor/masks'
 import { MaskHistory } from '../editor/history'
 import { gaussian, plane, toGray } from '../lib/image'
-import { makeImage } from './synthetic'
+import { makeImage, rng } from './synthetic'
 
 const W = 240
 const H = 180
@@ -113,6 +113,56 @@ describe('autoMasks', () => {
     expect(at(mask, left.x + 12, left.y + 55)).toBeLessThan(0.1)
     expect(at(front, left.x + 12, left.y + 55)).toBeGreaterThan(0.9)
     expect(at(front, right.x + 24, right.y + 55)).toBeLessThan(0.1)
+  })
+
+  it("never lets one clone's soft edge cover a neighbouring clone", () => {
+    const a = { x: 60, y: 40, w: 36, h: 110 }
+    const b = { x: 100, y: 40, w: 36, h: 110 }
+    const c = { x: 180, y: 40, w: 30, h: 100 }
+    const masks = autoMasks([a, b, c].map((person) => makeImage(W, H, { person })), W, H)
+    // Right edge of clone A, 4px from clone B.
+    expect(at(masks[1], a.x + a.w - 1, a.y + 55)).toBeLessThan(0.05)
+    expect(at(masks[1], b.x, b.y + 55)).toBeGreaterThan(0.95)
+    const [front, mask] = autoMasks([makeImage(W, H, { person: a }), makeImage(W, H, { person: b })], W, H)
+    expect(at(mask, a.x + a.w - 1, a.y + 55)).toBeLessThan(0.05)
+    expect(at(front, b.x, b.y + 55)).toBeLessThan(0.05)
+  })
+
+  it('keeps thin, low-contrast limbs attached to the body', () => {
+    const body = { x: 150, y: 40, w: 30, h: 100 }
+    const base = makeImage(W, H)
+    const shot = makeImage(W, H, { person: body })
+    // A 2px-tall arm reaching left, only slightly different from the background.
+    for (let y = 80; y < 82; y++) {
+      for (let x = 115; x < 150; x++) {
+        const i = (y * W + x) * 4
+        for (let ch = 0; ch < 3; ch++) shot[i + ch] = base[i + ch] + 20
+      }
+    }
+    const [, mask] = autoMasks([base, shot], W, H)
+    expect(at(mask, 120, 81)).toBeGreaterThan(0.6)
+    expect(at(mask, 135, 80)).toBeGreaterThan(0.6)
+  })
+
+  it('ignores sensor noise and slight exposure drift', () => {
+    const person = { x: 150, y: 40, w: 30, h: 100 }
+    const noisy = (img: Uint8ClampedArray, seed: number, gain: number) => {
+      const r = rng(seed)
+      for (let i = 0; i < img.length; i++) if ((i & 3) !== 3) img[i] = img[i] * gain + (r() - 0.5) * 16
+      return img
+    }
+    const base = noisy(makeImage(W, H), 1, 1)
+    const shot = noisy(makeImage(W, H, { person }), 2, 1.04)
+    const [front, mask] = autoMasks([base, shot], W, H)
+    let stray = 0
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const nearPerson = x > person.x - 12 && x < person.x + person.w + 12 && y > person.y - 12 && y < person.y + person.h + 12
+        if (!nearPerson && (at(mask, x, y) > 0.5 || at(front, x, y) > 0.5)) stray++
+      }
+    }
+    expect(stray / (W * H)).toBeLessThan(0.002)
+    expect(at(mask, person.x + 15, person.y + 50)).toBeGreaterThan(0.95)
   })
 
   it('with three shots, uses the median background', () => {
